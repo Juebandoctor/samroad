@@ -21,18 +21,19 @@ import time
 from argparse import ArgumentParser
 
 
-parser = ArgumentParser()
-parser.add_argument(
-    "--checkpoint", default=None, help="checkpoint of the model to test."
-)
-parser.add_argument(
-    "--config", default=None, help="model config."
-)
-parser.add_argument(
-    "--output_dir", default=None, help="Name of the output dir, if not specified will use timestamp"
-)
-parser.add_argument("--device", default="cuda", help="device to use for training")
-args = parser.parse_args()
+def build_arg_parser():
+    parser = ArgumentParser()
+    parser.add_argument(
+        "--checkpoint", default=None, help="checkpoint of the model to test."
+    )
+    parser.add_argument(
+        "--config", default=None, help="model config."
+    )
+    parser.add_argument(
+        "--output_dir", default=None, help="Name of the output dir, if not specified will use timestamp"
+    )
+    parser.add_argument("--device", default="cuda", help="device to use for training")
+    return parser
 
 
 def get_img_paths(root_dir, image_indices):
@@ -58,7 +59,45 @@ def get_batch_img_patches(img, batch_patch_info):
     return batch
 
 
-def infer_one_img(net, img, config):
+def compute_patch_weight_map(patch_size, device, eps=1.0):
+    y_coords = torch.arange(patch_size, dtype=torch.float32, device=device)
+    x_coords = torch.arange(patch_size, dtype=torch.float32, device=device)
+    yy, xx = torch.meshgrid(y_coords, x_coords, indexing='ij')
+    border_margin = torch.minimum(
+        torch.minimum(xx, yy),
+        torch.minimum((patch_size - 1) - xx, (patch_size - 1) - yy)
+    )
+    weight = border_margin + eps
+    max_weight = torch.max(weight)
+    if max_weight > 0:
+        weight = weight / max_weight
+    return weight
+
+
+def compute_point_border_margins(points, patch_size):
+    points = np.asarray(points, dtype=np.float32)
+    if points.shape[0] == 0:
+        return np.zeros((0, ), dtype=np.float32)
+
+    x = points[:, 0]
+    y = points[:, 1]
+    max_coord = float(patch_size - 1)
+    margins = np.minimum(
+        np.minimum(x, y),
+        np.minimum(max_coord - x, max_coord - y)
+    )
+    return np.maximum(margins, 0.0).astype(np.float32)
+
+
+def compute_edge_weight(src_margin, tgt_margin, mode, eps):
+    if mode == 'mean_margin':
+        weight = 0.5 * (src_margin + tgt_margin)
+    else:
+        weight = min(src_margin, tgt_margin)
+    return float(weight + eps)
+
+
+def infer_one_img(net, img, config, device="cuda"):
     # TODO(congrui): centralize these configs
     image_size = img.shape[0]
 
@@ -76,13 +115,19 @@ def infer_one_img(net, img, config):
     
 
     # [IMG_H, IMG_W]
-    fused_keypoint_mask = torch.zeros(img.shape[0:2], dtype=torch.float32).to(args.device, non_blocking=False)
-    fused_road_mask = torch.zeros(img.shape[0:2], dtype=torch.float32).to(args.device, non_blocking=False)
-    pixel_counter = torch.zeros(img.shape[0:2], dtype=torch.float32).to(args.device, non_blocking=False)
+    fused_keypoint_mask = torch.zeros(img.shape[0:2], dtype=torch.float32).to(device, non_blocking=False)
+    fused_road_mask = torch.zeros(img.shape[0:2], dtype=torch.float32).to(device, non_blocking=False)
+    pixel_counter = torch.zeros(img.shape[0:2], dtype=torch.float32).to(device, non_blocking=False)
+
+    enable_border_weight_fusion = getattr(config, 'ENABLE_BORDER_WEIGHT_FUSION', False)
+    border_weight_eps = float(getattr(config, 'BORDER_WEIGHT_EPS', 1.0))
+    edge_weight_mode = getattr(config, 'EDGE_WEIGHT_MODE', 'min_margin')
+    patch_weight_map = compute_patch_weight_map(config.PATCH_SIZE, device, eps=border_weight_eps) if enable_border_weight_fusion else None
 
     # stores img embeddings for toponet
     # list of [B, D, h, w], len=batch_num
     img_features = list()
+    orientation_features = list()
 
     for batch_index in range(batch_num):
         offset = batch_index * batch_size
@@ -91,18 +136,28 @@ def infer_one_img(net, img, config):
         batch_img_patches = get_batch_img_patches(img, batch_patch_info)
 
         with torch.no_grad():
-            batch_img_patches = batch_img_patches.to(args.device, non_blocking=False)
+            batch_img_patches = batch_img_patches.to(device, non_blocking=False)
             # [B, H, W, 2]
-            mask_scores, patch_img_features = net.infer_masks_and_img_features(batch_img_patches)
+            mask_scores, patch_img_features, patch_orientation_features, patch_orientation_map = net.infer_masks_and_img_features(
+                batch_img_patches,
+                return_orientation=True,
+            )
             img_features.append(patch_img_features)
+            orientation_features.append(patch_orientation_features)
         # Aggregate masks
         for patch_index, patch_info in enumerate(batch_patch_info):
             _, (x0, y0), (x1, y1) = patch_info
             keypoint_patch, road_patch = mask_scores[patch_index, :, :, 0], mask_scores[patch_index, :, :, 1]
-            fused_keypoint_mask[y0:y1, x0:x1] += keypoint_patch
-            fused_road_mask[y0:y1, x0:x1] += road_patch
-            pixel_counter[y0:y1, x0:x1] += torch.ones(road_patch.shape[0:2], dtype=torch.float32, device=args.device)
-    
+            if enable_border_weight_fusion:
+                fused_keypoint_mask[y0:y1, x0:x1] += keypoint_patch * patch_weight_map
+                fused_road_mask[y0:y1, x0:x1] += road_patch * patch_weight_map
+                pixel_counter[y0:y1, x0:x1] += patch_weight_map
+            else:
+                fused_keypoint_mask[y0:y1, x0:x1] += keypoint_patch
+                fused_road_mask[y0:y1, x0:x1] += road_patch
+                pixel_counter[y0:y1, x0:x1] += torch.ones(road_patch.shape[0:2], dtype=torch.float32, device=device)
+
+    pixel_counter = torch.clamp(pixel_counter, min=1e-6)
     fused_keypoint_mask /= pixel_counter
     fused_road_mask /= pixel_counter
     # range 0-1 -> 0-255
@@ -130,8 +185,8 @@ def infer_one_img(net, img, config):
         graph_rtree.insert(i, (x, y, x, y))
     
     ## Pass 2: infer toponet to predict topology of points from stored img features
-    edge_scores = defaultdict(float)
-    edge_counts = defaultdict(float)
+    edge_score_sum = defaultdict(float)
+    edge_weight_sum = defaultdict(float)
     for batch_index in range(batch_num):
         offset = batch_index * batch_size
         batch_patch_info = all_patch_info[offset : offset + batch_size]
@@ -140,6 +195,7 @@ def infer_one_img(net, img, config):
             'points': [],
             'pairs': [],
             'valid': [],
+            'point_margins': [],
         }
         idx_maps = []
 
@@ -169,10 +225,12 @@ def infer_one_img(net, img, config):
             tgt_idx = np.where(valid, knn_idx, src_idx)
             # [patch_point_num, n_nbr, 2]
             pairs = np.stack([src_idx, tgt_idx], axis=-1)
+            point_margins = compute_point_border_margins(patch_points, config.PATCH_SIZE)
 
             topo_data['points'].append(patch_points)
             topo_data['pairs'].append(pairs)
             topo_data['valid'].append(valid)
+            topo_data['point_margins'].append(point_margins)
             idx_maps.append(idx_patch2all)
         
         # collate
@@ -191,15 +249,24 @@ def infer_one_img(net, img, config):
         # infer toponet
         # [B, D, h, w]
         batch_features = img_features[batch_index]
+        batch_orientation_features = orientation_features[batch_index]
         # [B, N_sample, N_pair, 2]
-        batch_points = torch.tensor(collated['points'], device=args.device)
-        batch_pairs = torch.tensor(collated['pairs'], device=args.device)
-        batch_valid = torch.tensor(collated['valid'], device=args.device)
+        # Keep point coordinates in floating point for bilinear sampling and
+        # downstream geometric priors, while pair indices stay integer.
+        batch_points = torch.tensor(collated['points'], dtype=torch.float32, device=device)
+        batch_pairs = torch.tensor(collated['pairs'], dtype=torch.long, device=device)
+        batch_valid = torch.tensor(collated['valid'], dtype=torch.bool, device=device)
 
 
         with torch.no_grad():
             # [B, N_samples, N_pairs, 1]
-            topo_scores = net.infer_toponet(batch_features, batch_points, batch_pairs, batch_valid)
+            topo_scores = net.infer_toponet(
+                batch_features,
+                batch_points,
+                batch_pairs,
+                batch_valid,
+                orientation_features=batch_orientation_features,
+            )
                 
         # all-invalid (padded, no neighbors) queries returns nan scores
         # [B, N_samples, N_pairs]
@@ -215,18 +282,27 @@ def infer_one_img(net, img, config):
                     # idx to the full graph
                     src_idx_patch, tgt_idx_patch = collated['pairs'][bi, si, pi, :]
                     src_idx_all, tgt_idx_all = idx_maps[bi][src_idx_patch], idx_maps[bi][tgt_idx_patch]
+                    if src_idx_all == tgt_idx_all:
+                        continue
                     edge_score = topo_scores[bi, si, pi]
                     assert 0.0 <= edge_score <= 1.0
-                    edge_scores[(src_idx_all, tgt_idx_all)] += edge_score
-                    edge_counts[(src_idx_all, tgt_idx_all)] += 1.0
+                    edge_key = tuple(sorted((src_idx_all, tgt_idx_all)))
+                    if enable_border_weight_fusion:
+                        src_margin = float(collated['point_margins'][bi, src_idx_patch])
+                        tgt_margin = float(collated['point_margins'][bi, tgt_idx_patch])
+                        edge_weight = compute_edge_weight(src_margin, tgt_margin, edge_weight_mode, border_weight_eps)
+                    else:
+                        edge_weight = 1.0
+                    edge_score_sum[edge_key] += edge_score * edge_weight
+                    edge_weight_sum[edge_key] += edge_weight
 
     # avg edge scores and filter
     pred_edges = []
-    for edge, score_sum in edge_scores.items():
-        score = score_sum / edge_counts[edge] 
+    for edge, score_sum in edge_score_sum.items():
+        score = score_sum / max(edge_weight_sum[edge], 1e-6)
         if score > config.TOPO_THRESHOLD:
             pred_edges.append(edge)
-    pred_edges = np.array(pred_edges).reshape(-1, 2)
+    pred_edges = np.array(pred_edges, dtype=np.int32).reshape(-1, 2)
     pred_nodes = graph_points[:, ::-1]  # to rc
     
     
@@ -237,6 +313,7 @@ def infer_one_img(net, img, config):
 
 
 if __name__ == "__main__":
+    args = build_arg_parser().parse_args()
     config = load_config(args.config)
     
     # Builds eval model    
@@ -276,7 +353,7 @@ if __name__ == "__main__":
         img = read_rgb_img(rgb_pattern.format(img_id))
         start_seconds = time.time()
         # coords in (r, c)
-        pred_nodes, pred_edges, itsc_mask, road_mask = infer_one_img(net, img, config)
+        pred_nodes, pred_edges, itsc_mask, road_mask = infer_one_img(net, img, config, device=args.device)
         end_seconds = time.time()
         total_inference_seconds += (end_seconds - start_seconds)
 

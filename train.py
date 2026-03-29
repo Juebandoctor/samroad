@@ -81,7 +81,7 @@ if __name__ == "__main__":
         collate_fn=graph_collate_fn,
     )
 
-    checkpoint_callback = ModelCheckpoint(every_n_epochs=1, save_top_k=-1)
+    checkpoint_callback = ModelCheckpoint(every_n_epochs=1, save_top_k=1, save_last=True)
     lr_monitor = LearningRateMonitor(logging_interval='step')
 
     wandb_logger = WandbLogger()
@@ -101,4 +101,9 @@ if __name__ == "__main__":
         # profiler=profiler
         )
 
-    trainer.fit(net, train_dataloaders=train_loader, val_dataloaders=val_loader)
+    trainer.fit(
+        net,
+        train_dataloaders=train_loader,
+        val_dataloaders=val_loader,
+        ckpt_path=args.resume,
+    )

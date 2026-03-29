@@ -123,6 +123,64 @@ class GraphLabelGenerator():
             interesting_indices.update(nearby_indices)
         self.sample_weights = np.full((point_num, ), 0.1, dtype=np.float32)
         self.sample_weights[list(interesting_indices)] = 0.9
+
+    def _get_config(self, key, default):
+        return getattr(self.config, key, default)
+
+    def _fake_patch_samples(self):
+        sample_num = self.config.TOPO_SAMPLE_NUM
+        max_nbr_queries = self.config.MAX_NEIGHBOR_QUERIES
+        fake_points = np.array([[0.0, 0.0]], dtype=np.float32)
+        fake_sample = ([[0, 0]] * max_nbr_queries, [False] * max_nbr_queries, [False] * max_nbr_queries)
+        return fake_points, [fake_sample] * sample_num
+
+    def _transform_points_to_patch_frame(self, points, x0, y0, rot_index):
+        if points.shape[0] == 0:
+            return np.zeros((0, 2), dtype=np.float32)
+
+        points = np.array(points, dtype=np.float32, copy=True)
+        points -= np.array([x0, y0], dtype=np.float32)[np.newaxis, :]
+        points = np.concatenate([points, np.ones((points.shape[0], 1), dtype=np.float32)], axis=1)
+        trans = np.array([
+            [1, 0, -0.5 * self.config.PATCH_SIZE],
+            [0, 1, -0.5 * self.config.PATCH_SIZE],
+            [0, 0, 1],
+        ], dtype=np.float32)
+        # ccw 90 deg in img (x, y)
+        rot = np.array([
+            [0, 1, 0],
+            [-1, 0, 0],
+            [0, 0, 1],
+        ], dtype=np.float32)
+        points = points @ trans.T @ np.linalg.matrix_power(rot.T, rot_index) @ np.linalg.inv(trans.T)
+        return points[:, :2]
+
+    def _sample_false_positive_points(self, existing_points, fp_num, min_dist):
+        if fp_num <= 0:
+            return np.zeros((0, 2), dtype=np.float32)
+
+        patch_size = float(self.config.PATCH_SIZE)
+        sampled = []
+        max_trials = max(32, fp_num * 40)
+        all_existing = np.array(existing_points, dtype=np.float32, copy=True)
+        for _ in range(max_trials):
+            if len(sampled) >= fp_num:
+                break
+            candidate = np.random.uniform(0.0, patch_size, size=(2, )).astype(np.float32)
+            is_far = True
+            if all_existing.shape[0] > 0:
+                distances = np.linalg.norm(all_existing - candidate[np.newaxis, :], axis=1)
+                is_far = np.all(distances >= min_dist)
+            if is_far and len(sampled) > 0:
+                sampled_np = np.array(sampled, dtype=np.float32)
+                distances = np.linalg.norm(sampled_np - candidate[np.newaxis, :], axis=1)
+                is_far = np.all(distances >= min_dist)
+            if is_far:
+                sampled.append(candidate)
+
+        if len(sampled) == 0:
+            return np.zeros((0, 2), dtype=np.float32)
+        return np.array(sampled, dtype=np.float32)
     
     def sample_patch(self, patch, rot_index = 0):
         (x0, y0), (x1, y1) = patch
@@ -133,13 +191,8 @@ class GraphLabelGenerator():
         # Use NMS to downsample, params shall resemble inference time
         patch_indices = np.array(list(patch_indices))
         if len(patch_indices) == 0:
-            # print("==== Patch is empty ====")
-            # this shall be rare, but if no points in side the patch, return null stuff
-            sample_num = self.config.TOPO_SAMPLE_NUM
-            max_nbr_queries = self.config.MAX_NEIGHBOR_QUERIES
-            fake_points = np.array([[0.0, 0.0]], dtype=np.float32)
-            fake_sample = ([[0, 0]] * max_nbr_queries, [False] * max_nbr_queries, [False] * max_nbr_queries)
-            return fake_points, [fake_sample] * sample_num
+            # Empty patches are rare, but keep the original null-path behaviour.
+            return self._fake_patch_samples()
 
         patch_points = self.subdivide_points[patch_indices, :]
         
@@ -155,80 +208,124 @@ class GraphLabelGenerator():
         nmsed_points, kept_indices = graph_utils.nms_points(patch_points, nms_scores, radius=nms_radius, return_indices=True)
         # now this is into the subdivide graph
         nmsed_indices = patch_indices[kept_indices]
-        nmsed_point_num = nmsed_points.shape[0]
+        if nmsed_points.shape[0] == 0:
+            return self._fake_patch_samples()
 
+        # Transform GT-backed candidate points into the patch frame before augmentation.
+        gt_points_patch = self._transform_points_to_patch_frame(nmsed_points, x0, y0, rot_index)
+        gt_indices_patch = np.array(nmsed_indices, dtype=np.int32)
+
+        enable_point_drop = self._get_config('ENABLE_POINT_DROP', False)
+        if enable_point_drop:
+            drop_prob = float(self._get_config('POINT_DROP_PROB', 0.0))
+            keep_mask = np.random.uniform(size=gt_points_patch.shape[0]) >= drop_prob
+        else:
+            keep_mask = np.ones((gt_points_patch.shape[0], ), dtype=bool)
+
+        gt_points_patch = gt_points_patch[keep_mask]
+        gt_indices_patch = gt_indices_patch[keep_mask]
+        gt_sample_weights = self.sample_weights[gt_indices_patch] if gt_indices_patch.shape[0] > 0 else np.zeros((0, ), dtype=np.float32)
+
+        enable_point_jitter = self._get_config('ENABLE_POINT_JITTER', True)
+        if enable_point_jitter and gt_points_patch.shape[0] > 0:
+            jitter_std = float(self._get_config('POINT_JITTER_STD', 1.0))
+            gt_points_patch = gt_points_patch + np.random.normal(0.0, jitter_std, size=gt_points_patch.shape).astype(np.float32)
+
+        if gt_points_patch.shape[0] > 0:
+            gt_points_patch = np.clip(gt_points_patch, 0.0, float(self.config.PATCH_SIZE) - 1e-3)
+
+        enable_point_fp = self._get_config('ENABLE_POINT_FP', False)
+        fp_num = int(self._get_config('POINT_FP_NUM', 0)) if enable_point_fp else 0
+        fp_min_dist = float(self._get_config('POINT_FP_MIN_DIST', float(self.config.ROAD_NMS_RADIUS)))
+        fp_points_patch = self._sample_false_positive_points(gt_points_patch, fp_num, fp_min_dist)
+
+        augmented_points = gt_points_patch
+        point_is_gt = np.ones((gt_points_patch.shape[0], ), dtype=bool)
+        point_gt_indices = gt_indices_patch
+        point_sample_weights = gt_sample_weights.astype(np.float32)
+        if fp_points_patch.shape[0] > 0:
+            augmented_points = np.concatenate([augmented_points, fp_points_patch], axis=0) if augmented_points.shape[0] > 0 else fp_points_patch
+            point_is_gt = np.concatenate([point_is_gt, np.zeros((fp_points_patch.shape[0], ), dtype=bool)], axis=0)
+            point_gt_indices = np.concatenate([point_gt_indices, -np.ones((fp_points_patch.shape[0], ), dtype=np.int32)], axis=0)
+            fp_sample_weight = float(np.min(gt_sample_weights)) if gt_sample_weights.shape[0] > 0 else 1.0
+            point_sample_weights = np.concatenate(
+                [point_sample_weights, np.full((fp_points_patch.shape[0], ), fp_sample_weight, dtype=np.float32)],
+                axis=0
+            )
+
+        augmented_point_num = augmented_points.shape[0]
+        if augmented_point_num == 0:
+            return self._fake_patch_samples()
 
         sample_num = self.config.TOPO_SAMPLE_NUM  # has to be greater than 1
-        sample_weights = self.sample_weights[nmsed_indices]
-        # indices into the nmsed points in the patch
-        sample_indices_in_nmsed = np.random.choice(
-            np.arange(start=0, stop=nmsed_points.shape[0], dtype=np.int32),
-            size=sample_num, replace=True, p=sample_weights / np.sum(sample_weights))
-        # indices into the subdivided graph
-        sample_indices = nmsed_indices[sample_indices_in_nmsed]
-        
+        sample_weights = point_sample_weights
+        if np.sum(sample_weights) <= 0:
+            sample_weights = np.ones((augmented_point_num, ), dtype=np.float32)
+        sample_indices_in_points = np.random.choice(
+            np.arange(start=0, stop=augmented_point_num, dtype=np.int32),
+            size=sample_num,
+            replace=True,
+            p=sample_weights / np.sum(sample_weights),
+        )
+
         radius = self.config.NEIGHBOR_RADIUS
         max_nbr_queries = self.config.MAX_NEIGHBOR_QUERIES  # has to be greater than 1
-        nmsed_kdtree = scipy.spatial.KDTree(nmsed_points)
-        sampled_points = self.subdivide_points[sample_indices, :]
+        point_kdtree = scipy.spatial.KDTree(augmented_points)
+        sampled_points = augmented_points[sample_indices_in_points, :]
         # [n_sample, n_nbr]
         # k+1 because the nearest one is always self
-        knn_d, knn_idx = nmsed_kdtree.query(sampled_points, k=max_nbr_queries + 1, distance_upper_bound=radius)
+        knn_d, knn_idx = point_kdtree.query(sampled_points, k=max_nbr_queries + 1, distance_upper_bound=radius)
+        knn_idx = np.atleast_2d(knn_idx)
 
 
         samples = []
 
         for i in range(sample_num):
-            source_node = sample_indices[i]
-            valid_nbr_indices = knn_idx[i, knn_idx[i, :] < nmsed_point_num]
-            valid_nbr_indices = valid_nbr_indices[1:] # the nearest one is self so remove
-            target_nodes = [nmsed_indices[ni] for ni in valid_nbr_indices]  
+            source_point_idx = int(sample_indices_in_points[i])
+            valid_nbr_indices = knn_idx[i, knn_idx[i, :] < augmented_point_num]
+            valid_nbr_indices = valid_nbr_indices[valid_nbr_indices != source_point_idx]
 
-            ### BFS to find immediate neighbors on graph
-            reached_nodes = graph_utils.bfs_with_conditions(self.full_graph_subdivide, source_node, set(target_nodes), radius // self.subdivide_resolution)
-            shall_connect = [t in reached_nodes for t in target_nodes]
-            ###
+            source_is_gt = bool(point_is_gt[source_point_idx])
+            source_node = int(point_gt_indices[source_point_idx]) if source_is_gt else -1
+            gt_target_nodes = []
+            gt_target_lookup = {}
+            for target_point_idx in valid_nbr_indices:
+                target_point_idx = int(target_point_idx)
+                if point_is_gt[target_point_idx]:
+                    gt_target_node = int(point_gt_indices[target_point_idx])
+                    gt_target_nodes.append(gt_target_node)
+                    gt_target_lookup[target_point_idx] = gt_target_node
 
+            if source_is_gt and len(gt_target_nodes) > 0:
+                reached_nodes = graph_utils.bfs_with_conditions(
+                    self.full_graph_subdivide,
+                    source_node,
+                    set(gt_target_nodes),
+                    radius // self.subdivide_resolution,
+                )
+            else:
+                reached_nodes = set()
+
+            shall_connect = []
             pairs = []
             valid = []
-            source_nmsed_idx = sample_indices_in_nmsed[i]
-            for target_nmsed_idx in valid_nbr_indices:
-                pairs.append((source_nmsed_idx, target_nmsed_idx))
+            for target_point_idx in valid_nbr_indices:
+                target_point_idx = int(target_point_idx)
+                pairs.append((source_point_idx, target_point_idx))
                 valid.append(True)
+                target_is_gt = bool(point_is_gt[target_point_idx])
+                connected = source_is_gt and target_is_gt and (gt_target_lookup[target_point_idx] in reached_nodes)
+                shall_connect.append(connected)
 
             # zero-pad
             for i in range(len(pairs), max_nbr_queries):
-                pairs.append((source_nmsed_idx, source_nmsed_idx))
+                pairs.append((source_point_idx, source_point_idx))
                 shall_connect.append(False)
                 valid.append(False)
 
             samples.append((pairs, shall_connect, valid))
 
-        # Transform points
-        # [N, 2]
-        nmsed_points -= np.array([x0, y0])[np.newaxis, :]
-        # homo for rot
-        # [N, 3]
-        nmsed_points = np.concatenate([nmsed_points, np.ones((nmsed_point_num, 1), dtype=nmsed_points.dtype)], axis=1)
-        trans = np.array([
-            [1, 0, -0.5 * self.config.PATCH_SIZE],
-            [0, 1, -0.5 * self.config.PATCH_SIZE],
-            [0, 0, 1],
-        ], dtype=np.float32)
-        # ccw 90 deg in img (x, y)
-        rot = np.array([
-            [0, 1, 0],
-            [-1, 0, 0],
-            [0, 0, 1],
-        ], dtype=np.float32)
-        nmsed_points = nmsed_points @ trans.T @ np.linalg.matrix_power(rot.T, rot_index) @ np.linalg.inv(trans.T)
-        nmsed_points = nmsed_points[:, :2]
-            
-        # Add noise
-        noise_scale = 1.0  # pixels
-        nmsed_points += np.random.normal(0.0, noise_scale, size=nmsed_points.shape)
-
-        return nmsed_points, samples
+        return augmented_points.astype(np.float32), samples
     
 
 def test_graph_label_generator():

@@ -1,5 +1,35 @@
-spacenet
-cityscale
+# Datasets
+spacenet/
+cityscale/
+processed/
+
+# Model weights and checkpoints
+sam_ckpts/
+checkpoints/
+
+# Experiment outputs
+save/
+wandb/
+lightning_logs/
+
+# Local environments and editor state
+.venv/
+.vscode/
+.codex
+.codex/
+__pycache__/
 *.pyc
+*.pyo
 *.lprof
-*.png
+nohup.out
+
+# OS noise
+.DS_Store
+
+# Metric intermediates
+cityscale_metrics/gt.json
+cityscale_metrics/prop.json
+cityscale_metrics/results/
+spacenet_metrics/gt.json
+spacenet_metrics/prop.json
+spacenet_metrics/results/

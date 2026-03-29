@@ -8,7 +8,7 @@ output_dirs=(
     # "cityscale_toponet_no_tgt_features"
     # "cityscale_toponet_8x8"
     # "cityscale_toponet_4x4"
-    cityscale_toponet_no_itsc
+    cityscale_pred
 )
 
 # Base directory where the output directories are located

@@ -148,6 +148,73 @@ class TopoNet(nn.Module):
         return logits, scores
 
 
+class OrientationHead(nn.Module):
+    """Predicts a lightweight 2D orientation field from shared image embeddings."""
+
+    def __init__(self, feature_dim, orientation_dim=2):
+        super().__init__()
+        if orientation_dim != 2:
+            raise ValueError("Only 2D orientation vectors (cos, sin) are supported in this lightweight head.")
+
+        self.orientation_dim = orientation_dim
+        self.net = nn.Sequential(
+            nn.Conv2d(feature_dim, feature_dim, kernel_size=3, padding=1),
+            LayerNorm2d(feature_dim),
+            nn.GELU(),
+            nn.Conv2d(feature_dim, orientation_dim, kernel_size=1),
+        )
+
+    def forward(self, image_embeddings):
+        orientation_logits = self.net(image_embeddings)
+        orientation_vectors = F.normalize(orientation_logits, dim=1, eps=1e-6)
+        return orientation_logits, orientation_vectors
+
+
+class EdgeOrientationFusion(nn.Module):
+    """Fuses TopoNet predictions with a lightweight orientation prior outside TopoNet."""
+
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+
+    def forward(self, points, point_orientations, pairs, valid, topo_logits, topo_scores):
+        if point_orientations is None:
+            return topo_logits, topo_scores, None
+
+        batch_size, n_samples, n_pairs, _ = pairs.shape
+        pairs_flat = pairs.view(batch_size, -1, 2)
+        batch_indices = torch.arange(batch_size, device=points.device).view(-1, 1).expand(-1, n_samples * n_pairs)
+
+        src_points = points[batch_indices, pairs_flat[:, :, 0]]
+        tgt_points = points[batch_indices, pairs_flat[:, :, 1]]
+        src_orientation = point_orientations[batch_indices, pairs_flat[:, :, 0]]
+        tgt_orientation = point_orientations[batch_indices, pairs_flat[:, :, 1]]
+
+        direction = tgt_points - src_points
+        direction = direction / torch.clamp(torch.linalg.norm(direction, dim=-1, keepdim=True), min=1e-6)
+        src_orientation = F.normalize(src_orientation, dim=-1, eps=1e-6)
+        tgt_orientation = F.normalize(tgt_orientation, dim=-1, eps=1e-6)
+
+        # Tangent direction is sign-invariant for roads, so we use |dot| alignment.
+        src_alignment = torch.abs(torch.sum(src_orientation * direction, dim=-1, keepdim=True))
+        tgt_alignment = torch.abs(torch.sum(tgt_orientation * direction, dim=-1, keepdim=True))
+        mutual_alignment = torch.abs(torch.sum(src_orientation * tgt_orientation, dim=-1, keepdim=True))
+        orientation_prior = (src_alignment + tgt_alignment + mutual_alignment) / 3.0
+        orientation_prior = orientation_prior.view(batch_size, n_samples, n_pairs, 1)
+        neutral_prior = torch.full_like(orientation_prior, 0.5)
+        orientation_prior = torch.where(valid.unsqueeze(-1), orientation_prior, neutral_prior)
+
+        if getattr(self.config, 'ENABLE_ORIENTATION_FUSION', False):
+            alpha = float(getattr(self.config, 'TOPO_ORIENTATION_ALPHA', 0.8))
+            alpha = min(max(alpha, 0.0), 1.0)
+            fused_scores = topo_scores * alpha + orientation_prior * (1.0 - alpha)
+            fused_scores = torch.clamp(fused_scores, min=1e-4, max=1.0 - 1e-4)
+            fused_logits = torch.logit(fused_scores)
+            return fused_logits, fused_scores, orientation_prior
+
+        return topo_logits, topo_scores, orientation_prior
+
+
 
 class _LoRA_qkv(nn.Module):
     """In Sam it is implemented as
@@ -298,6 +365,13 @@ class SAMRoad(pl.LightningModule):
         #### TOPONet
         self.bilinear_sampler = BilinearSampler(config)
         self.topo_net = TopoNet(config, encoder_output_dim)
+        self.enable_orientation_head = getattr(config, 'ENABLE_ORIENTATION_HEAD', False)
+        if self.enable_orientation_head:
+            orientation_dim = int(getattr(config, 'ORIENTATION_DIM', 2))
+            self.orientation_head = OrientationHead(encoder_output_dim, orientation_dim=orientation_dim)
+        else:
+            self.orientation_head = None
+        self.edge_orientation_fusion = EdgeOrientationFusion(config)
 
 
         #### LORA
@@ -410,19 +484,12 @@ class SAMRoad(pl.LightningModule):
                 new_state_dict[k] = rel_pos_params[0, 0, ...]
         return new_state_dict
 
-    
-    def forward(self, rgb, graph_points, pairs, valid):
-        # rgb: [B, H, W, C]
-        # graph_points: [B, N_points, 2]
-        # pairs: [B, N_samples, N_pairs, 2]
-        # valid: [B, N_samples, N_pairs]
-
+    def _encode_image(self, rgb):
         x = rgb.permute(0, 3, 1, 2)
-        # [B, C, H, W]
         x = (x - self.pixel_mean) / self.pixel_std
-        # [B, D, h, w]
-        image_embeddings = self.image_encoder(x)
-        # mask_logits, mask_scores: [B, 2, H, W]
+        return self.image_encoder(x)
+
+    def _decode_masks(self, image_embeddings):
         if self.config.USE_SAM_DECODER:
             sparse_embeddings, dense_embeddings = self.prompt_encoder(
                 points=None, boxes=None, masks=None
@@ -444,68 +511,121 @@ class SAMRoad(pl.LightningModule):
         else:
             mask_logits = self.map_decoder(image_embeddings)
             mask_scores = torch.sigmoid(mask_logits)
-        
-        ## Predicts local topology
+        return mask_logits, mask_scores
+
+    def _predict_orientation(self, image_embeddings):
+        if not self.enable_orientation_head:
+            return None, None, None
+
+        orientation_logits, orientation_features = self.orientation_head(image_embeddings)
+        orientation_map = F.interpolate(
+            orientation_features,
+            (self.image_size, self.image_size),
+            mode="bilinear",
+            align_corners=False,
+        )
+        return orientation_logits, orientation_features, orientation_map
+
+    def _predict_topology(self, image_embeddings, graph_points, pairs, valid, orientation_features=None):
+        # Inference may collate graph points from integer numpy arrays. Keep
+        # coordinates in floating point so sampling and geometric fusion stay
+        # numerically well-defined.
+        graph_points = graph_points.to(torch.float32)
         point_features = self.bilinear_sampler(image_embeddings, graph_points)
-        # [B, N_sample, N_pair, 1]
         topo_logits, topo_scores = self.topo_net(graph_points, point_features, pairs, valid)
-        
+
+        point_orientations = None
+        if orientation_features is not None:
+            point_orientations = self.bilinear_sampler(orientation_features, graph_points)
+        fused_logits, fused_scores, orientation_prior = self.edge_orientation_fusion(
+            graph_points,
+            point_orientations,
+            pairs,
+            valid,
+            topo_logits,
+            topo_scores,
+        )
+        return topo_logits, topo_scores, fused_logits, fused_scores, orientation_prior
+
+    
+    def forward(self, rgb, graph_points, pairs, valid, return_aux=False):
+        # rgb: [B, H, W, C]
+        # graph_points: [B, N_points, 2]
+        # pairs: [B, N_samples, N_pairs, 2]
+        # valid: [B, N_samples, N_pairs]
+
+        image_embeddings = self._encode_image(rgb)
+        mask_logits, mask_scores = self._decode_masks(image_embeddings)
+        orientation_logits, orientation_features, orientation_map = self._predict_orientation(image_embeddings)
+        raw_topo_logits, raw_topo_scores, topo_logits, topo_scores, orientation_prior = self._predict_topology(
+            image_embeddings,
+            graph_points,
+            pairs,
+            valid,
+            orientation_features=orientation_features,
+        )
         
         # [B, H, W, 2]
         mask_logits = mask_logits.permute(0, 2, 3, 1)
         mask_scores = mask_scores.permute(0, 2, 3, 1)
-        return mask_logits, mask_scores, topo_logits, topo_scores
+        if orientation_map is not None:
+            orientation_map = orientation_map.permute(0, 2, 3, 1)
+        if not return_aux:
+            return mask_logits, mask_scores, topo_logits, topo_scores
+        aux = {
+            'image_embeddings': image_embeddings,
+            'orientation_logits': orientation_logits,
+            'orientation_features': orientation_features,
+            'orientation_map': orientation_map,
+            'raw_topo_logits': raw_topo_logits,
+            'raw_topo_scores': raw_topo_scores,
+            'orientation_prior': orientation_prior,
+        }
+        return mask_logits, mask_scores, topo_logits, topo_scores, aux
     
-    def infer_masks_and_img_features(self, rgb):
+    def infer_masks_and_img_features(self, rgb, return_orientation=False):
         # rgb: [B, H, W, C]
         # graph_points: [B, N_points, 2]
         # pairs: [B, N_samples, N_pairs, 2]
         # valid: [B, N_samples, N_pairs]
 
-        x = rgb.permute(0, 3, 1, 2)
-        # [B, C, H, W]
-        x = (x - self.pixel_mean) / self.pixel_std
-        # [B, D, h, w]
-        image_embeddings = self.image_encoder(x)
-        # mask_logits, mask_scores: [B, 2, H, W]
-        if self.config.USE_SAM_DECODER:
-            sparse_embeddings, dense_embeddings = self.prompt_encoder(
-                points=None, boxes=None, masks=None
-            )
-            low_res_logits, iou_predictions = self.mask_decoder(
-                image_embeddings=image_embeddings,
-                image_pe=self.prompt_encoder.get_dense_pe(),
-                sparse_prompt_embeddings=sparse_embeddings,
-                dense_prompt_embeddings=dense_embeddings,
-                multimask_output=True
-            )
-            mask_logits = F.interpolate(
-                low_res_logits,
-                (self.image_encoder.img_size, self.image_encoder.img_size),
-                mode="bilinear",
-                align_corners=False,
-            )
-            mask_scores = torch.sigmoid(mask_logits)
-        else:
-            mask_logits = self.map_decoder(image_embeddings)
-            mask_scores = torch.sigmoid(mask_logits)
+        image_embeddings = self._encode_image(rgb)
+        mask_logits, mask_scores = self._decode_masks(image_embeddings)
+        _, orientation_features, orientation_map = self._predict_orientation(image_embeddings)
         
         # [B, H, W, 2]
         mask_scores = mask_scores.permute(0, 2, 3, 1)
-        return mask_scores, image_embeddings
+        if orientation_map is not None:
+            orientation_map = orientation_map.permute(0, 2, 3, 1)
+        if not return_orientation:
+            return mask_scores, image_embeddings
+        return mask_scores, image_embeddings, orientation_features, orientation_map
     
 
-    def infer_toponet(self, image_embeddings, graph_points, pairs, valid):
+    def infer_toponet(self, image_embeddings, graph_points, pairs, valid, orientation_features=None, return_aux=False):
         # image_embeddings: [B, D, h, w]
         # graph_points: [B, N_points, 2]
         # pairs: [B, N_samples, N_pairs, 2]
         # valid: [B, N_samples, N_pairs]
 
-        ## Predicts local topology
-        point_features = self.bilinear_sampler(image_embeddings, graph_points)
-        # [B, N_sample, N_pair, 1]
-        topo_logits, topo_scores = self.topo_net(graph_points, point_features, pairs, valid)
-        return topo_scores
+        if orientation_features is None:
+            _, orientation_features, _ = self._predict_orientation(image_embeddings)
+
+        raw_topo_logits, raw_topo_scores, topo_logits, topo_scores, orientation_prior = self._predict_topology(
+            image_embeddings,
+            graph_points,
+            pairs,
+            valid,
+            orientation_features=orientation_features,
+        )
+        if not return_aux:
+            return topo_scores
+        aux = {
+            'raw_topo_logits': raw_topo_logits,
+            'raw_topo_scores': raw_topo_scores,
+            'orientation_prior': orientation_prior,
+        }
+        return topo_scores, aux
 
 
     def training_step(self, batch, batch_idx):
@@ -673,6 +793,12 @@ class SAMRoad(pl.LightningModule):
             'lr': self.config.BASE_LR
         }]
         param_dicts += topo_net_params
+        if self.enable_orientation_head:
+            orientation_params = [{
+                'params': [p for p in self.orientation_head.parameters()],
+                'lr': self.config.BASE_LR
+            }]
+            param_dicts += orientation_params
         
         for i, param_dict in enumerate(param_dicts):
             param_num = sum([int(p.numel()) for p in param_dict['params']])
@@ -683,4 +809,3 @@ class SAMRoad(pl.LightningModule):
         # warmup = torch.optim.lr_scheduler.LinearLR(optimizer, start_factor=0.1, end_factor=1.0, total_iters=10)
         step_lr = torch.optim.lr_scheduler.MultiStepLR(optimizer, milestones=[9,], gamma=0.1)
         return {'optimizer': optimizer, 'lr_scheduler': step_lr}
-
